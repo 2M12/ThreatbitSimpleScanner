@@ -12,7 +12,7 @@
 ![PySide6](https://img.shields.io/badge/PySide6-6CBD8B?style=for-the-badge&logo=Qt&logoColor=white)
 ![Nuitka](https://img.shields.io/badge/Nuitka-2D2D2D?style=for-the-badge&logo=python&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)
-![Version](https://img.shields.io/badge/version-1.3-blue)
+![Version](https://img.shields.io/badge/version-1.3.1-blue)
 ![GitHub commit activity](https://img.shields.io/github/commit-activity/m/2M12/ThreatbitSimpleScanner?style=for-the-badge)
 ![GitHub stars](https://img.shields.io/github/stars/2M12/ThreatbitSimpleScanner?style=for-the-badge)
 ![GitHub watchers](https://img.shields.io/github/watchers/2M12/ThreatbitSimpleScanner?style=for-the-badge)
@@ -165,10 +165,5 @@ python main.py
 ### Права администратора
 ### Если скачивается .py скрипт - установка нужных библиотек
 
-## ☑️ Hash-суммы
-```bash
-MD5	37e9a690b40dbd281e9c4b04a0958e0e
-SHA-256	34eaf973e5a34bf0169f324d5be008af4509c95e3d35103250594ae1e3f3d405
-```
 ## 📜 Лицензия
 MIT © 2026 Mikhail (2M12) / ThreatBit
