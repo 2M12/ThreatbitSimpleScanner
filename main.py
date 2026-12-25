@@ -11,6 +11,7 @@ from datetime import datetime
 import json
 import urllib.request
 import urllib.error
+import re
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import base64
@@ -21,7 +22,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem, QStackedWidget, QLabel, QFrame, QMessageBox,
     QTreeWidget, QTreeWidgetItem, QHeaderView, QDialog, QDialogButtonBox,
     QMenu, QInputDialog, QFileDialog, QSplitter, QAbstractItemView,
-    QTabWidget, QScrollArea
+    QTabWidget, QScrollArea, QComboBox
 )
 from PySide6.QtCore import Qt, QSize, QTimer, Signal, QObject, QThread
 from PySide6.QtGui import QFont, QColor, QPalette, QIcon, QAction, QCursor
@@ -36,7 +37,7 @@ import win32crypt
 import wmi
 import psutil
 
-VERSION = "1.3"
+VERSION = "1.3.1"
 GITHUB_RELEASES_URL = "https://api.github.com/repos/2M12/ThreatbitSimpleScanner/releases/latest"
 DOWNLOAD_URL = "https://github.com/2M12/ThreatbitSimpleScanner/releases/latest"
 
@@ -68,12 +69,72 @@ def is_winpe():
         return False
 
 
+def get_windows_dir():
+    return Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows")
+
+
+def get_system32_dir():
+    windows_dir = get_windows_dir()
+    sysnative = windows_dir / "Sysnative"
+    if sysnative.is_dir():
+        return sysnative
+    return windows_dir / "System32"
+
+
+def get_system_executable(name):
+    return str(get_system32_dir() / name)
+
+
+def get_firmware_type():
+    try:
+        firmware_type = ctypes.c_uint()
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetFirmwareType.argtypes = [ctypes.POINTER(ctypes.c_uint)]
+        kernel32.GetFirmwareType.restype = ctypes.c_bool
+        if kernel32.GetFirmwareType(ctypes.byref(firmware_type)):
+            if firmware_type.value == 1:
+                return "BIOS"
+            if firmware_type.value == 2:
+                return "UEFI"
+    except Exception:
+        pass
+
+    try:
+        system32_dir = get_system32_dir()
+        if (system32_dir / "winload.efi").exists():
+            return "UEFI"
+        if (system32_dir / "winload.exe").exists():
+            return "BIOS"
+    except Exception:
+        pass
+
+    return "UNKNOWN"
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def no_window_flags():
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def load_hive(path, name):
-    subprocess.run(["reg", "load", f"HKLM\\{name}", path], capture_output=True, check=False)
+    subprocess.run([get_system_executable("reg.exe"), "load", f"HKLM\\{name}", path],
+                   capture_output=True, check=False, creationflags=no_window_flags())
 
 
 def unload_hive(name):
-    subprocess.run(["reg", "unload", f"HKLM\\{name}"], capture_output=True, check=False)
+    subprocess.run([get_system_executable("reg.exe"), "unload", f"HKLM\\{name}"],
+                   capture_output=True, check=False, creationflags=no_window_flags())
+
+
+def version_key(version):
+    return tuple(int(part) for part in re.findall(r"\d+", str(version)))
 
 
 def check_for_updates():
@@ -82,7 +143,7 @@ def check_for_updates():
         with urllib.request.urlopen(req, timeout=5) as response:
             data = json.loads(response.read().decode())
             latest_version = data.get("tag_name", "").replace("v", "")
-            if latest_version and latest_version != VERSION:
+            if latest_version and version_key(latest_version) > version_key(VERSION):
                 return True, latest_version, data.get("html_url", DOWNLOAD_URL)
             return False, VERSION, DOWNLOAD_URL
     except:
@@ -119,7 +180,12 @@ class ScanWorker(QThread):
         self.current_step = 0
         self.threats = []
         self.suspicious = []
+        self.sfc_cancelled = False
+        self._cancel_event = threading.Event()
         self._executor = ThreadPoolExecutor(max_workers=4)
+
+    def cancel(self):
+        self._cancel_event.set()
 
     def run(self):
         steps = [
@@ -164,9 +230,52 @@ class ScanWorker(QThread):
         self.signals.finished.emit(self.threats, self.suspicious)
 
     def _run_sfc_parallel(self):
+        if self._cancel_event.is_set():
+            self.sfc_cancelled = True
+            self.signals.status.emit("sfc /scannow отменён")
+            self.log_action("sfc /scannow отменён до запуска")
+            return
+
         self.signals.status.emit("Выполнение sfc /scannow (параллельно)...")
         self.log_action("Запуск sfc /scannow (параллельно)")
-        subprocess.run(["sfc", "/scannow"], capture_output=True, encoding='cp866', errors='ignore')
+        flags = no_window_flags()
+
+        try:
+            process = subprocess.Popen(
+                [get_system_executable("sfc.exe"), "/scannow"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+            )
+        except Exception as e:
+            self.log_action(f"Не удалось запустить sfc /scannow: {e}")
+            return
+
+        while process.poll() is None:
+            if self._cancel_event.is_set():
+                self.sfc_cancelled = True
+                self.log_action("Отмена sfc /scannow...")
+                try:
+                    subprocess.run(
+                        [get_system_executable("taskkill.exe"), "/f", "/t", "/pid", str(process.pid)],
+                        capture_output=True, creationflags=flags, timeout=15,
+                    )
+                except Exception:
+                    pass
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                self.signals.status.emit("sfc /scannow отменён")
+                self.log_action("sfc /scannow отменён")
+                return
+            time.sleep(0.25)
+
+        self.log_action(f"sfc /scannow завершён (код {process.returncode})")
 
     def _reset_network_parallel(self):
         self.signals.status.emit("Сброс сетевых параметров (параллельно)...")
@@ -186,15 +295,48 @@ class ScanWorker(QThread):
             pass
 
     def _restore_mbr_parallel(self):
-        self.signals.status.emit("Восстановление MBR (параллельно)...")
-        self.log_action("Восстановление MBR (параллельно)")
+        method = self.options.get("restore_mbr_method", "auto")
+        firmware = get_firmware_type()
+        if method == "auto":
+            method = "bootrec" if firmware == "BIOS" else "bcdboot"
+
+        self.signals.status.emit("Восстановление загрузчика (параллельно)...")
+        self.log_action(f"Восстановление загрузчика: метод {method}, прошивка {firmware}")
+        flags = no_window_flags()
+
+        if method == "bcdboot":
+            try:
+                result = subprocess.run(
+                    [get_system_executable("bcdboot.exe"), str(get_windows_dir())],
+                    capture_output=True, text=True, encoding='cp866', errors='ignore',
+                    timeout=300, creationflags=flags,
+                )
+                output = (result.stdout or result.stderr or "").strip()
+                self.log_action(f"bcdboot завершён (код {result.returncode})")
+                if output:
+                    self.log_action(output[:1000])
+            except subprocess.TimeoutExpired:
+                self.log_action("bcdboot: превышено время ожидания")
+            except Exception as e:
+                self.log_action(f"Ошибка bcdboot: {e}")
+            return
+
         commands = [
-            'bootrec /fixmbr',
-            'bootrec /fixboot',
-            'bootrec /rebuildbcd',
+            [get_system_executable("bootrec.exe"), "/fixmbr"],
+            [get_system_executable("bootrec.exe"), "/fixboot"],
+            [get_system_executable("bootrec.exe"), "/rebuildbcd"],
         ]
         for cmd in commands:
-            subprocess.run(cmd, shell=True, capture_output=True, encoding='cp866', errors='ignore')
+            try:
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True, encoding='cp866', errors='ignore',
+                    stdin=subprocess.DEVNULL, timeout=300, creationflags=flags,
+                )
+                self.log_action(f"{' '.join(cmd)} завершён (код {result.returncode})")
+            except subprocess.TimeoutExpired:
+                self.log_action(f"{' '.join(cmd)}: превышено время ожидания")
+            except Exception as e:
+                self.log_action(f"Ошибка {cmd[0]}: {e}")
 
     def log_action(self, msg):
         self.signals.log.emit(msg)
@@ -312,6 +454,7 @@ class ScanWorker(QThread):
             description="Оболочка Windows изменена, возможна подмена проводника"
         )
 
+        userinit_expected = str(get_windows_dir() / "System32" / "userinit.exe")
         userinit_actual, _ = self.get_reg_value(
             winreg.HKEY_LOCAL_MACHINE,
             r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
@@ -320,14 +463,14 @@ class ScanWorker(QThread):
         if userinit_actual is not None:
             if isinstance(userinit_actual, str):
                 cleaned = userinit_actual.strip().rstrip(',').lower()
-                if cleaned != r"c:\windows\system32\userinit.exe":
+                if cleaned != userinit_expected.lower():
                     desc = f"Userinit изменён: {userinit_actual}, возможна загрузка вредоносного ПО"
                     self.signals.threat_found.emit(
                         r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Userinit",
                         "red", desc)
                     self.threats.append((winreg.HKEY_LOCAL_MACHINE,
                                          r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
-                                         "Userinit", r"C:\Windows\system32\userinit.exe,", "value", "red", desc))
+                                         "Userinit", userinit_expected + ",", "value", "red", desc))
             else:
                 desc = "Userinit имеет неверный тип данных"
                 self.signals.threat_found.emit(
@@ -335,7 +478,7 @@ class ScanWorker(QThread):
                     "red", desc)
                 self.threats.append((winreg.HKEY_LOCAL_MACHINE,
                                      r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
-                                     "Userinit", r"C:\Windows\system32\userinit.exe,", "value", "red", desc))
+                                     "Userinit", userinit_expected + ",", "value", "red", desc))
 
         self.check_registry_value(
             r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows",
@@ -763,21 +906,23 @@ class ScanWorker(QThread):
         self.signals.status.emit("Проверка подписей системных файлов...")
         self.log_action("Начало проверки подписей системных файлов")
 
+        windows_dir = get_windows_dir()
+        system32_dir = get_system32_dir()
         critical_files = [
-            (r"C:\Windows\System32\ntdll.dll", "NT Layer DLL"),
-            (r"C:\Windows\System32\kernel32.dll", "Windows NT BASE API"),
-            (r"C:\Windows\System32\user32.dll", "User32"),
-            (r"C:\Windows\System32\advapi32.dll", "Advapi32"),
-            (r"C:\Windows\System32\shell32.dll", "Shell32"),
-            (r"C:\Windows\System32\ws2_32.dll", "Winsock2"),
-            (r"C:\Windows\System32\winlogon.exe", "Winlogon"),
-            (r"C:\Windows\System32\lsass.exe", "LSA"),
-            (r"C:\Windows\System32\services.exe", "Services"),
-            (r"C:\Windows\System32\svchost.exe", "Service Host"),
-            (r"C:\Windows\System32\csrss.exe", "CSRSS"),
-            (r"C:\Windows\System32\smss.exe", "SMSS"),
-            (r"C:\Windows\explorer.exe", "Explorer"),
-            (r"C:\Windows\System32\dwm.exe", "DWM"),
+            (str(system32_dir / "ntdll.dll"), "NT Layer DLL"),
+            (str(system32_dir / "kernel32.dll"), "Windows NT BASE API"),
+            (str(system32_dir / "user32.dll"), "User32"),
+            (str(system32_dir / "advapi32.dll"), "Advapi32"),
+            (str(system32_dir / "shell32.dll"), "Shell32"),
+            (str(system32_dir / "ws2_32.dll"), "Winsock2"),
+            (str(system32_dir / "winlogon.exe"), "Winlogon"),
+            (str(system32_dir / "lsass.exe"), "LSA"),
+            (str(system32_dir / "services.exe"), "Services"),
+            (str(system32_dir / "svchost.exe"), "Service Host"),
+            (str(system32_dir / "csrss.exe"), "CSRSS"),
+            (str(system32_dir / "smss.exe"), "SMSS"),
+            (str(windows_dir / "explorer.exe"), "Explorer"),
+            (str(system32_dir / "dwm.exe"), "DWM"),
         ]
 
         for file_path, description in critical_files:
@@ -788,9 +933,10 @@ class ScanWorker(QThread):
                 self.signals.log.emit(f"[YELLOW] {file_path} — {desc}")
                 continue
 
+            safe_path = file_path.replace("'", "''")
             ps_script = f"""
             $ErrorActionPreference = 'SilentlyContinue'
-            $sig = Get-AuthenticodeSignature '{file_path}'
+            $sig = Get-AuthenticodeSignature '{safe_path}'
             if ($sig) {{
                 $status = $sig.Status.ToString()
                 $signer = if ($sig.SignerCertificate) {{ $sig.SignerCertificate.Subject }} else {{ 'N/A' }}
@@ -1210,6 +1356,16 @@ class QuarantinePage(QWidget):
                     break
 
 
+REG_HIVES = [
+    ("HKLM\\SOFTWARE", "SOFTWARE.reg"),
+    ("HKLM\\SYSTEM", "SYSTEM.reg"),
+    ("HKLM\\SAM", "SAM.reg"),
+    ("HKLM\\SECURITY", "SECURITY.reg"),
+    ("HKCU", "CURRENT_USER.reg"),
+]
+REG_IMPORT_HIVES = ("HKLM\\SOFTWARE", "HKLM\\SYSTEM", "HKCU")
+
+
 class RegBackup:
     def __init__(self, parent=None):
         self.backup_dir = Path.home() / "Documents" / "Threatbit" / "RegBacks"
@@ -1218,42 +1374,73 @@ class RegBackup:
     def create_backup(self):
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_path = self.backup_dir / timestamp
-        backup_path.mkdir(parents=True, exist_ok=True)
+        suffix = 1
+        while backup_path.exists():
+            backup_path = self.backup_dir / f"{timestamp}_{suffix}"
+            suffix += 1
+        backup_path.mkdir(parents=True, exist_ok=False)
 
-        hives = [
-            ("HKLM\\SOFTWARE", "SOFTWARE.reg"),
-            ("HKLM\\SYSTEM", "SYSTEM.reg"),
-            ("HKLM\\SAM", "SAM.reg"),
-            ("HKLM\\SECURITY", "SECURITY.reg"),
-            ("HKCU", "CURRENT_USER.reg"),
-        ]
-
-        success = []
-        failed = []
-
-        for hive, filename in hives:
+        def export_hive(hive, filename):
             output_file = backup_path / filename
             try:
                 result = subprocess.run(
-                    ["reg", "export", hive, str(output_file), "/y"],
-                    capture_output=True, text=True, encoding='cp866', errors='ignore'
+                    [get_system_executable("reg.exe"), "export", hive, str(output_file), "/y"],
+                    capture_output=True, text=True, encoding="cp866", errors="ignore",
+                    timeout=1800, creationflags=no_window_flags(),
                 )
-                if result.returncode == 0:
-                    success.append((hive, filename))
-                else:
-                    failed.append((hive, result.stderr))
+                if result.returncode != 0 or not output_file.exists() or output_file.stat().st_size == 0:
+                    message = (result.stderr or result.stdout or "").strip()
+                    if output_file.exists() and output_file.stat().st_size == 0:
+                        try:
+                            output_file.unlink()
+                        except Exception:
+                            pass
+                    return hive, filename, False, message or f"reg export завершился с кодом {result.returncode}"
+                return hive, filename, True, {
+                    "size": output_file.stat().st_size,
+                    "sha256": file_sha256(output_file),
+                }
             except Exception as e:
-                failed.append((hive, str(e)))
+                return hive, filename, False, str(e)
+
+        success = []
+        failed = []
+        files = {}
+        sizes = {}
+        hashes = {}
+
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            futures = [executor.submit(export_hive, hive, filename) for hive, filename in REG_HIVES]
+            for future in futures:
+                try:
+                    hive, filename, ok, info = future.result()
+                except Exception as e:
+                    failed.append(("неизвестный куст", str(e)))
+                    continue
+                if ok:
+                    success.append((hive, filename))
+                    files[hive] = filename
+                    sizes[hive] = info["size"]
+                    hashes[hive] = info["sha256"]
+                else:
+                    failed.append((hive, info))
 
         manifest = {
             "timestamp": timestamp,
             "created": datetime.now().isoformat(),
             "version": VERSION,
-            "hives": [h for h, _ in success],
+            "format": "reg-export",
+            "hives": [hive for hive, _ in success],
+            "files": files,
+            "sizes": sizes,
+            "hashes": hashes,
+            "total_size": sum(sizes.values()),
         }
 
-        with open(backup_path / "manifest.json", "w", encoding="utf-8") as f:
+        manifest_tmp = backup_path / "manifest.json.tmp"
+        with open(manifest_tmp, "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=4, ensure_ascii=False)
+        os.replace(manifest_tmp, backup_path / "manifest.json")
 
         return backup_path, success, failed
 
@@ -1262,22 +1449,111 @@ class RegBackup:
         if not self.backup_dir.exists():
             return backups
 
+        default_files = dict(REG_HIVES)
         for item in self.backup_dir.iterdir():
-            if item.is_dir() and (item / "manifest.json").exists():
-                try:
-                    with open(item / "manifest.json", "r", encoding="utf-8") as f:
-                        manifest = json.load(f)
-                    backups.append({
-                        "path": item,
-                        "timestamp": manifest.get("timestamp", item.name),
-                        "created": manifest.get("created", "N/A"),
-                        "hives": manifest.get("hives", []),
-                    })
-                except:
-                    pass
+            if not item.is_dir() or not (item / "manifest.json").exists():
+                continue
+            try:
+                with open(item / "manifest.json", "r", encoding="utf-8") as f:
+                    manifest = json.load(f)
+
+                files = manifest.get("files")
+                if not isinstance(files, dict) or not files:
+                    files = {
+                        hive: filename
+                        for hive, filename in default_files.items()
+                        if (item / filename).exists()
+                    }
+
+                sizes = manifest.get("sizes")
+                if not isinstance(sizes, dict):
+                    sizes = {}
+                total_size = sum(sizes.values())
+                if not total_size:
+                    for filename in files.values():
+                        file_path = item / filename
+                        if file_path.exists():
+                            total_size += file_path.stat().st_size
+
+                backups.append({
+                    "path": item,
+                    "timestamp": manifest.get("timestamp", item.name),
+                    "created": manifest.get("created", "N/A"),
+                    "hives": manifest.get("hives", list(files.keys())),
+                    "files": files,
+                    "hashes": manifest.get("hashes", {}),
+                    "total_size": total_size,
+                })
+            except Exception:
+                pass
 
         backups.sort(key=lambda x: x["created"], reverse=True)
         return backups
+
+    def restore_backup(self, backup_path, hives):
+        backup_path = Path(backup_path)
+        manifest_path = backup_path / "manifest.json"
+        if not manifest_path.exists():
+            return [(hive, False, "Файл manifest.json не найден") for hive in hives]
+
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception as e:
+            return [(hive, False, f"Не удалось прочитать manifest.json: {e}") for hive in hives]
+
+        default_files = dict(REG_HIVES)
+        files = manifest.get("files")
+        if not isinstance(files, dict) or not files:
+            files = {
+                hive: filename
+                for hive, filename in default_files.items()
+                if (backup_path / filename).exists()
+            }
+        hashes = manifest.get("hashes")
+        if not isinstance(hashes, dict):
+            hashes = {}
+
+        results = []
+        for hive in hives:
+            if hive not in REG_IMPORT_HIVES:
+                results.append((hive, False, "В работающей системе этот куст не восстанавливается — используйте WinPE"))
+                continue
+
+            filename = files.get(hive) or default_files.get(hive)
+            file_path = backup_path / filename if filename else None
+            if not file_path or not file_path.exists():
+                results.append((hive, False, "Файл резервной копии не найден"))
+                continue
+
+            expected_hash = hashes.get(hive)
+            if expected_hash:
+                try:
+                    actual_hash = file_sha256(file_path)
+                except Exception as e:
+                    results.append((hive, False, f"Не удалось проверить файл: {e}"))
+                    continue
+                if actual_hash != expected_hash:
+                    results.append((hive, False, "Хэш файла не совпадает — копия повреждена"))
+                    continue
+
+            try:
+                result = subprocess.run(
+                    [get_system_executable("reg.exe"), "import", str(file_path)],
+                    capture_output=True, text=True, encoding="cp866", errors="ignore",
+                    timeout=1800, creationflags=no_window_flags(),
+                )
+                ok = result.returncode == 0
+                message = (result.stderr or result.stdout or "").strip()
+                if not message:
+                    message = "Импорт выполнен" if ok else f"reg import завершился с кодом {result.returncode}"
+                results.append((hive, ok, message))
+            except subprocess.TimeoutExpired:
+                results.append((hive, False, "Превышено время ожидания импорта"))
+            except Exception as e:
+                results.append((hive, False, str(e)))
+
+        return results
 
 
 class FixWorker(QThread):
@@ -1345,6 +1621,215 @@ class FixWorker(QThread):
                     self.fix_log.emit(f"[FIXED] {key_path}\\{value_name} — восстановлено в {expected}")
         except Exception as e:
             self.fix_log.emit(f"[ERROR] {key_path}\\{value_name} — {str(e)}")
+
+
+class RegBackupWorker(QThread):
+    done = Signal(str, list, list)
+
+    def __init__(self, reg_backup, parent=None):
+        super().__init__(parent)
+        self.reg_backup = reg_backup
+
+    def run(self):
+        try:
+            backup_path, success, failed = self.reg_backup.create_backup()
+            self.done.emit(str(backup_path), success, failed)
+        except Exception as e:
+            self.done.emit("", [], [("все кусты", str(e))])
+
+
+class RegRestoreWorker(QThread):
+    done = Signal(object)
+
+    def __init__(self, reg_backup, backup_path, hives, parent=None):
+        super().__init__(parent)
+        self.reg_backup = reg_backup
+        self.backup_path = backup_path
+        self.hives = hives
+
+    def run(self):
+        result = {
+            "safety_backup": "",
+            "safety_failed": [],
+            "results": [],
+            "error": "",
+        }
+        try:
+            safety_path, safety_success, safety_failed = self.reg_backup.create_backup()
+            result["safety_backup"] = str(safety_path)
+            result["safety_failed"] = safety_failed
+            if not safety_success:
+                result["error"] = "Не удалось создать страховочную копию реестра"
+                self.done.emit(result)
+                return
+            result["results"] = self.reg_backup.restore_backup(self.backup_path, self.hives)
+        except Exception as e:
+            result["error"] = str(e)
+        self.done.emit(result)
+
+
+class ThreatSelectionDialog(QDialog):
+    def __init__(self, threats, suspicious, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Результаты сканирования")
+        self.resize(1050, 600)
+        self.selected_items = []
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        header = QLabel(
+            f"Найдено угроз: {len(threats)}   Подозрительных: {len(suspicious)}\n"
+            "Отметьте элементы, которые нужно исправить. Снятая галочка — пропустить."
+        )
+        header.setFont(QFont("Consolas", 10))
+        header.setStyleSheet("color: white;")
+        layout.addWidget(header)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Исправить", "Тип", "Объект", "Описание"])
+        self.tree.setFont(QFont("Consolas", 9))
+        self.tree.setRootIsDecorated(False)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.tree.setStyleSheet("""
+            QTreeWidget {
+                background-color: #252526;
+                color: white;
+                border: 1px solid #555;
+            }
+            QTreeWidget::item:selected {
+                background-color: #007ACC;
+            }
+            QHeaderView::section {
+                background-color: #333;
+                color: white;
+                padding: 4px;
+                border: 1px solid #555;
+            }
+        """)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tree.header().setSectionResizeMode(2, QHeaderView.Interactive)
+        self.tree.header().setStretchLastSection(True)
+        self.tree.setColumnWidth(2, 380)
+
+        for item_data, is_red in [(item, True) for item in threats] + [(item, False) for item in suspicious]:
+            self.add_finding(item_data, is_red)
+
+        layout.addWidget(self.tree)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(6)
+
+        select_all_button = QPushButton("Выбрать все")
+        select_red_button = QPushButton("Выбрать угрозы")
+        select_yellow_button = QPushButton("Выбрать подозрительные")
+        clear_button = QPushButton("Снять все")
+
+        for button in [select_all_button, select_red_button, select_yellow_button, clear_button]:
+            button.setFont(QFont("Consolas", 9))
+            button.setStyleSheet("""
+                QPushButton {
+                    background-color: #2D2D2D;
+                    color: white;
+                    border: 1px solid #555;
+                    padding: 6px 10px;
+                    border-radius: 4px;
+                }
+                QPushButton:hover { background-color: #3D3D3D; }
+            """)
+            buttons.addWidget(button)
+
+        buttons.addStretch()
+
+        fix_button = QPushButton("Исправить выбранное")
+        fix_button.setFont(QFont("Consolas", 10, QFont.Bold))
+        fix_button.setStyleSheet("""
+            QPushButton {
+                background-color: #007ACC;
+                color: white;
+                border: none;
+                padding: 8px 16px;
+                border-radius: 4px;
+            }
+            QPushButton:hover { background-color: #0098FF; }
+        """)
+        skip_button = QPushButton("Пропустить всё")
+        skip_button.setFont(QFont("Consolas", 10))
+        skip_button.setStyleSheet("""
+            QPushButton {
+                background-color: #2D2D2D;
+                color: white;
+                border: 1px solid #555;
+                padding: 8px 16px;
+                border-radius: 4px;
+            }
+            QPushButton:hover { background-color: #3D3D3D; }
+        """)
+        buttons.addWidget(fix_button)
+        buttons.addWidget(skip_button)
+        layout.addLayout(buttons)
+
+        select_all_button.clicked.connect(lambda: self.set_checks(None, Qt.Checked))
+        select_red_button.clicked.connect(lambda: self.set_checks("red", Qt.Checked))
+        select_yellow_button.clicked.connect(lambda: self.set_checks("yellow", Qt.Checked))
+        clear_button.clicked.connect(lambda: self.set_checks(None, Qt.Unchecked))
+        fix_button.clicked.connect(self.accept_selected)
+        skip_button.clicked.connect(self.reject)
+
+    def add_finding(self, item_data, is_red):
+        hive, key_path, value_name, expected, action, threat_type, description = item_data
+        if hive is None:
+            target = str(key_path)
+        elif value_name:
+            target = f"{key_path}\\{value_name}"
+        else:
+            target = str(key_path)
+
+        type_text = "Угроза" if is_red else "Подозрительное"
+        item = QTreeWidgetItem(["", type_text, target, description])
+        item.setData(0, Qt.UserRole, item_data)
+        item.setToolTip(2, target)
+        item.setToolTip(3, description)
+
+        if action == "info":
+            item.setText(0, "—")
+            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            item.setForeground(1, QColor("#FFD93D"))
+        else:
+            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+            item.setCheckState(0, Qt.Checked if is_red else Qt.Unchecked)
+            item.setForeground(1, QColor("#FF6B6B" if is_red else "#FFD93D"))
+
+        self.tree.addTopLevelItem(item)
+
+    def set_checks(self, threat_type, state):
+        for index in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(index)
+            if not (item.flags() & Qt.ItemIsUserCheckable):
+                continue
+            item_data = item.data(0, Qt.UserRole)
+            if threat_type is not None and item_data[5] != threat_type:
+                continue
+            item.setCheckState(0, state)
+
+    def accept_selected(self):
+        selected = []
+        for index in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(index)
+            if not (item.flags() & Qt.ItemIsUserCheckable):
+                continue
+            if item.checkState(0) == Qt.Checked:
+                selected.append(item.data(0, Qt.UserRole))
+
+        if not selected:
+            QMessageBox.information(self, "Ничего не выбрано",
+                                    "Отметьте хотя бы один элемент для исправления или нажмите «Пропустить всё».")
+            return
+
+        self.selected_items = selected
+        self.accept()
 
 
 class MainWindow(QMainWindow):
@@ -1498,6 +1983,8 @@ class ScanPage(QWidget):
         self.main_window = main_window
         self.worker = None
         self.fix_worker = None
+        self.backup_worker = None
+        self.restore_worker = None
         self.threats_list = []
         self.suspicious_list = []
         self.found_threats = []
@@ -1513,14 +2000,11 @@ class ScanPage(QWidget):
         options_layout.setSpacing(4)
 
         checks = [
-            ("Удалять все вредоносные (красные) элементы", "remove_red", True),
-            ("Удалять все подозрительные (жёлтые) элементы", "remove_yellow", False),
             ("Выполнить логирование действий в Documents", "log_enabled", True),
             ("Восстановить UAC на полный доступ", "restore_uac", True),
-            ("Сбросить схемы электропитания", "reset_power", False),
             ("Включить полную функцию Defender", "enable_defender", True),
             ("Восстановление ассоциаций", "restore_associations", True),
-            ("Восстановить MBR", "restore_mbr", False),
+            ("Восстановить загрузчик (MBR/BCD)", "restore_mbr", False),
             ("Восстановление шрифтов [BETA]", "restore_fonts", False),
             ("Выполнить sfc /scannow после проверки", "run_sfc", False),
             ("Сбросить Winsock, файл Hosts и DNS-кэш", "reset_network", False),
@@ -1535,19 +2019,55 @@ class ScanPage(QWidget):
             self.checkboxes[key] = cb
             options_layout.addWidget(cb)
 
-        self.backup_button = QPushButton("Создать RegBack [WIP]")
-        self.backup_button.setFont(QFont("Consolas", 10))
-        self.backup_button.setStyleSheet("""
-            QPushButton {
-                background-color: #2D2D2D;
+        mbr_layout = QHBoxLayout()
+        mbr_layout.setSpacing(6)
+        mbr_label = QLabel("Метод восстановления загрузчика:")
+        mbr_label.setFont(QFont("Consolas", 9))
+        mbr_label.setStyleSheet("color: white;")
+        self.mbr_method_combo = QComboBox()
+        self.mbr_method_combo.addItem("Автоматически (по прошивке)", "auto")
+        self.mbr_method_combo.addItem("Стандартные команды (bootrec)", "bootrec")
+        self.mbr_method_combo.addItem("bcdboot", "bcdboot")
+        self.mbr_method_combo.setFont(QFont("Consolas", 9))
+        self.mbr_method_combo.setStyleSheet("""
+            QComboBox {
+                background-color: #252526;
                 color: white;
                 border: 1px solid #555;
-                padding: 8px;
-                border-radius: 5px;
+                padding: 4px;
+                border-radius: 3px;
             }
-            QPushButton:hover { background-color: #3D3D3D; }
+            QComboBox QAbstractItemView {
+                background-color: #252526;
+                color: white;
+                selection-background-color: #007ACC;
+            }
         """)
+        firmware_label = QLabel(f"Прошивка: {get_firmware_type()}")
+        firmware_label.setFont(QFont("Consolas", 8))
+        firmware_label.setStyleSheet("color: #AAAAAA;")
+        mbr_layout.addWidget(mbr_label)
+        mbr_layout.addWidget(self.mbr_method_combo, 1)
+        mbr_layout.addWidget(firmware_label)
+        options_layout.addLayout(mbr_layout)
+
+        self.backup_button = QPushButton("Создать резервную копию реестра")
+        self.backup_button.setFont(QFont("Consolas", 10))
+        self.restore_backup_button = QPushButton("Откатить из RegBack")
+        self.restore_backup_button.setFont(QFont("Consolas", 10))
+        for button in [self.backup_button, self.restore_backup_button]:
+            button.setStyleSheet("""
+                QPushButton {
+                    background-color: #2D2D2D;
+                    color: white;
+                    border: 1px solid #555;
+                    padding: 8px;
+                    border-radius: 5px;
+                }
+                QPushButton:hover { background-color: #3D3D3D; }
+            """)
         self.backup_button.clicked.connect(self.create_backup)
+        self.restore_backup_button.clicked.connect(self.restore_backup)
 
         self.scan_button = QPushButton("Сканировать")
         self.scan_button.setFont(QFont("Consolas", 11, QFont.Bold))
@@ -1589,6 +2109,21 @@ class ScanPage(QWidget):
             }
         """)
 
+        self.cancel_button = QPushButton("Отменить sfc /scannow")
+        self.cancel_button.setFont(QFont("Consolas", 9))
+        self.cancel_button.setStyleSheet("""
+            QPushButton {
+                background-color: #2D2D2D;
+                color: white;
+                border: 1px solid #555;
+                padding: 6px;
+                border-radius: 4px;
+            }
+            QPushButton:hover { background-color: #3D3D3D; }
+        """)
+        self.cancel_button.setVisible(False)
+        self.cancel_button.clicked.connect(self.cancel_scan)
+
         self.threats_text = QTextEdit()
         self.threats_text.setReadOnly(True)
         self.threats_text.setMaximumHeight(130)
@@ -1621,6 +2156,7 @@ class ScanPage(QWidget):
 
         progress_layout.addWidget(self.status_label)
         progress_layout.addWidget(self.progress_bar)
+        progress_layout.addWidget(self.cancel_button)
         progress_layout.addWidget(self.threats_text)
         progress_layout.addWidget(self.scan_again_button)
 
@@ -1629,25 +2165,39 @@ class ScanPage(QWidget):
         scroll_area.setWidget(self.options_frame)
         scroll_area.setStyleSheet("QScrollArea { border: none; }")
 
+        buttons_layout = QHBoxLayout()
+        buttons_layout.setSpacing(6)
+        buttons_layout.addWidget(self.backup_button)
+        buttons_layout.addWidget(self.restore_backup_button)
+
         layout.addWidget(scroll_area)
-        layout.addWidget(self.backup_button)
+        layout.addLayout(buttons_layout)
         layout.addWidget(self.scan_button)
         layout.addWidget(self.progress_frame)
         layout.addStretch()
 
     def create_backup(self):
-        reply = QMessageBox.question(
-            self, "RegBack [WIP]",
-            "Функция создания резервной копии реестра находится в разработке.\n\n"
-            "Создать резервную копию сейчас?\n"
-            "Восстановление из RegBack пока недоступно.",
-            QMessageBox.Yes | QMessageBox.No
-        )
-
-        if reply != QMessageBox.Yes:
+        if self.backup_worker is not None and self.backup_worker.isRunning():
             return
 
-        backup_path, success, failed = self.reg_backup.create_backup()
+        self.backup_button.setEnabled(False)
+        self.restore_backup_button.setEnabled(False)
+        self.scan_button.setEnabled(False)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+
+        self.backup_worker = RegBackupWorker(self.reg_backup, self)
+        self.backup_worker.done.connect(self.on_backup_done)
+        self.backup_worker.start()
+
+    def on_backup_done(self, backup_path, success, failed):
+        QApplication.restoreOverrideCursor()
+        self.backup_button.setEnabled(True)
+        self.restore_backup_button.setEnabled(True)
+        self.scan_button.setEnabled(True)
+
+        if not backup_path:
+            QMessageBox.warning(self, "RegBack", "Не удалось создать резервную копию реестра.")
+            return
 
         msg = f"Резервная копия реестра создана:\n{backup_path}\n\nУспешно: {len(success)} кустов\nОшибки: {len(failed)}"
 
@@ -1663,33 +2213,230 @@ class ScanPage(QWidget):
 
         QMessageBox.information(self, "RegBack", msg)
 
+    def restore_backup(self):
+        if self.restore_worker is not None and self.restore_worker.isRunning():
+            return
+
+        backups = self.reg_backup.list_backups()
+        if not backups:
+            QMessageBox.information(
+                self, "RegBack",
+                "Резервные копии не найдены.\n"
+                f"Папка: {self.reg_backup.backup_dir}"
+            )
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Откат из RegBack")
+        dialog.resize(760, 420)
+        dialog_layout = QVBoxLayout(dialog)
+        dialog_layout.setSpacing(8)
+
+        label = QLabel("Выберите резервную копию для отката:")
+        label.setFont(QFont("Consolas", 10))
+        label.setStyleSheet("color: white;")
+        dialog_layout.addWidget(label)
+
+        list_widget = QListWidget()
+        list_widget.setFont(QFont("Consolas", 9))
+        list_widget.setStyleSheet("""
+            QListWidget {
+                background-color: #252526;
+                color: white;
+                border: 1px solid #555;
+            }
+            QListWidget::item:selected {
+                background-color: #007ACC;
+            }
+        """)
+        for backup in backups:
+            total_mb = backup.get("total_size", 0) / (1024 * 1024)
+            hives = ", ".join(backup.get("hives", [])) or "нет данных"
+            item = QListWidgetItem(
+                f"{backup.get('created', 'N/A')}    |    {total_mb:.1f} МБ    |    {hives}"
+            )
+            item.setData(Qt.UserRole, str(backup["path"]))
+            list_widget.addItem(item)
+        list_widget.setCurrentRow(0)
+        dialog_layout.addWidget(list_widget)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        dialog_layout.addWidget(buttons)
+
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        current_item = list_widget.currentItem()
+        if current_item is None:
+            return
+
+        backup_path = Path(current_item.data(Qt.UserRole))
+        backup = next((b for b in backups if str(b["path"]) == str(backup_path)), None)
+        if backup is None:
+            return
+
+        available_hives = [
+            hive for hive in REG_IMPORT_HIVES
+            if hive in backup.get("files", {})
+        ]
+        if not available_hives:
+            QMessageBox.warning(
+                self, "RegBack",
+                "В этой копии нет кустов, которые можно импортировать в работающей системе."
+            )
+            return
+
+        hive_dialog = QDialog(self)
+        hive_dialog.setWindowTitle("Кусты для отката")
+        hive_dialog.resize(620, 360)
+        hive_layout = QVBoxLayout(hive_dialog)
+        hive_layout.setSpacing(6)
+
+        hive_label = QLabel("Отметьте кусты, которые нужно восстановить:")
+        hive_label.setFont(QFont("Consolas", 10))
+        hive_label.setStyleSheet("color: white;")
+        hive_layout.addWidget(hive_label)
+
+        hive_checks = {}
+        for hive in available_hives:
+            cb = QCheckBox(hive)
+            cb.setChecked(True)
+            cb.setFont(QFont("Consolas", 9))
+            cb.setStyleSheet("color: white;")
+            hive_checks[hive] = cb
+            hive_layout.addWidget(cb)
+
+        note = QLabel(
+            "SAM и SECURITY не восстанавливаются в работающей системе — только офлайн.\n"
+            "Импорт SYSTEM/SOFTWARE может примениться не полностью — полный откат надёжнее в WinPE.\n"
+            "Импорт .reg объединяет ветки и не удаляет записи, появившиеся после копии.\n"
+            "Перед откатом будет создана страховочная копия текущего состояния."
+        )
+        note.setFont(QFont("Consolas", 8))
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #AAAAAA;")
+        hive_layout.addWidget(note)
+
+        hive_buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        hive_buttons.accepted.connect(hive_dialog.accept)
+        hive_buttons.rejected.connect(hive_dialog.reject)
+        hive_layout.addWidget(hive_buttons)
+
+        if hive_dialog.exec() != QDialog.Accepted:
+            return
+
+        selected_hives = [hive for hive, cb in hive_checks.items() if cb.isChecked()]
+        if not selected_hives:
+            QMessageBox.information(self, "RegBack", "Не выбран ни один куст для отката.")
+            return
+
+        reply = QMessageBox.warning(
+            self, "Подтверждение отката",
+            "Восстановить выбранные кусты из резервной копии?\n\n"
+            f"Копия: {backup_path}\n"
+            f"Кусты: {', '.join(selected_hives)}\n\n"
+            "Импорт объединяет данные с текущим реестром. Для применения всех изменений\n"
+            "может потребоваться перезагрузка. Продолжить?",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        self.backup_button.setEnabled(False)
+        self.restore_backup_button.setEnabled(False)
+        self.scan_button.setEnabled(False)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+
+        self.restore_worker = RegRestoreWorker(self.reg_backup, backup_path, selected_hives, self)
+        self.restore_worker.done.connect(self.on_restore_done)
+        self.restore_worker.start()
+
+    def on_restore_done(self, result):
+        QApplication.restoreOverrideCursor()
+        self.backup_button.setEnabled(True)
+        self.restore_backup_button.setEnabled(True)
+        self.scan_button.setEnabled(True)
+
+        if result.get("error"):
+            QMessageBox.warning(self, "RegBack", f"Откат не выполнен:\n{result['error']}")
+            return
+
+        msg = "Откат завершён.\n"
+        if result.get("safety_backup"):
+            msg += f"\nСтраховочная копия: {result['safety_backup']}\n"
+
+        if result.get("safety_failed"):
+            msg += "\nНе удалось сохранить перед откатом:"
+            for hive, error in result["safety_failed"]:
+                msg += f"\n  ✗ {hive}: {error}"
+            msg += "\n"
+
+        results = result.get("results", [])
+        ok_count = sum(1 for _, ok, _ in results if ok)
+        fail_count = len(results) - ok_count
+        msg += f"\nВосстановлено кустов: {ok_count}\nОшибок: {fail_count}"
+
+        if results:
+            msg += "\n\nРезультат:"
+            for hive, ok, message in results:
+                prefix = "✓" if ok else "✗"
+                short_message = message.replace("\n", " ").strip()
+                if len(short_message) > 300:
+                    short_message = short_message[:300] + "..."
+                msg += f"\n  {prefix} {hive}: {short_message}"
+
+        msg += "\n\nРекомендуется перезагрузить компьютер."
+
+        if fail_count:
+            QMessageBox.warning(self, "RegBack", msg)
+        else:
+            QMessageBox.information(self, "RegBack", msg)
+
+
     def reset_scan(self):
         self.options_frame.setVisible(True)
         self.backup_button.setVisible(True)
+        self.restore_backup_button.setVisible(True)
+        self.backup_button.setEnabled(True)
+        self.restore_backup_button.setEnabled(True)
         self.scan_button.setVisible(True)
+        self.scan_button.setEnabled(True)
         self.progress_frame.setVisible(False)
         self.scan_again_button.setVisible(False)
+        self.cancel_button.setVisible(False)
+        self.cancel_button.setEnabled(True)
+        self.cancel_button.setText("Отменить sfc /scannow")
         self.threats_list.clear()
         self.suspicious_list.clear()
         self.found_threats.clear()
         self.found_suspicious.clear()
         self.threats_text.clear()
+        self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.status_label.setText("Готов к сканированию")
 
     def start_scan(self):
         self.options_frame.setVisible(False)
         self.backup_button.setVisible(False)
+        self.restore_backup_button.setVisible(False)
         self.scan_button.setVisible(False)
         self.progress_frame.setVisible(True)
         self.scan_again_button.setVisible(False)
+        self.cancel_button.setEnabled(True)
+        self.cancel_button.setText("Отменить sfc /scannow")
+        self.cancel_button.setVisible(self.checkboxes["run_sfc"].isChecked())
         self.threats_list.clear()
         self.suspicious_list.clear()
         self.found_threats.clear()
         self.found_suspicious.clear()
         self.threats_text.clear()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
 
         options = {key: cb.isChecked() for key, cb in self.checkboxes.items()}
+        options["restore_mbr_method"] = self.mbr_method_combo.currentData()
         self.worker = ScanWorker(options)
         self.worker.signals.progress.connect(self.progress_bar.setValue)
         self.worker.signals.status.connect(self.status_label.setText)
@@ -1697,6 +2444,13 @@ class ScanPage(QWidget):
         self.worker.signals.finished.connect(self.scan_finished)
         self.worker.signals.log.connect(self.log_message)
         self.worker.start()
+
+    def cancel_scan(self):
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.cancel()
+            self.cancel_button.setEnabled(False)
+            self.cancel_button.setText("Отмена...")
+            self.status_label.setText("Отмена sfc /scannow...")
 
     def add_threat(self, path, threat_type, description):
         color = "#FF6B6B" if threat_type == "red" else "#FFD93D"
@@ -1721,7 +2475,11 @@ class ScanPage(QWidget):
 
     def scan_finished(self, threats, suspicious):
         self.progress_bar.setValue(100)
-        self.status_label.setText("Сканирование завершено!")
+        self.cancel_button.setVisible(False)
+        if self.worker is not None and self.worker.sfc_cancelled:
+            self.status_label.setText("Сканирование завершено (sfc /scannow отменён)")
+        else:
+            self.status_label.setText("Сканирование завершено!")
         self.scan_again_button.setVisible(True)
         self.found_threats = threats
         self.found_suspicious = suspicious
@@ -1739,23 +2497,15 @@ class ScanPage(QWidget):
                                                                                 "$balmsg.ShowBalloonTip(10000);"
         ], encoding='cp866', errors='ignore')
 
-        msg = QMessageBox(self)
-        msg.setWindowTitle("Результаты сканирования")
-        msg.setText(f"Найдено угроз: {len(threats)}\nПодозрительных: {len(suspicious)}")
-        msg.setIcon(QMessageBox.Warning)
-
-        fix_threats = msg.addButton("Починить Threats", QMessageBox.ActionRole)
-        skip_all = msg.addButton("Пропустить всё", QMessageBox.RejectRole)
-        skip_suspicious = msg.addButton("Пропустить Suspicious", QMessageBox.ActionRole)
-        fix_suspicious = msg.addButton("Починить Suspicious", QMessageBox.ActionRole)
-
-        msg.exec()
-
-        clicked = msg.clickedButton()
-        if clicked == fix_threats:
-            self.fix_items(self.found_threats, "threats")
-        elif clicked == fix_suspicious:
-            self.fix_items(self.found_suspicious, "suspicious")
+        if not threats and not suspicious:
+            QMessageBox.information(
+                self, "Результаты сканирования",
+                "Угроз и подозрительных элементов не найдено."
+            )
+        else:
+            dialog = ThreatSelectionDialog(threats, suspicious, self)
+            if dialog.exec() == QDialog.Accepted:
+                self.fix_items(dialog.selected_items, "выбранные элементы")
 
         chkdsk_msg = QMessageBox.question(
             self, "CheckDisk",
